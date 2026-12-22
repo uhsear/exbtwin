@@ -91,7 +91,7 @@ stops at what they document.
 
 Python 3.9 or newer, and no packages. `--self-test` needs no portal, no token and no network
 beyond a stub on `127.0.0.1`. The self-test ran green on Python 3.9.25, 3.12.10 and 3.13.2 on
-Windows and on 3.12.3 on Linux, with the same 225 assertions on each.
+Windows and on 3.12.3 on Linux, with the same 231 assertions on each.
 
 ```
 git clone https://github.com/uhsear/exbtwin.git
@@ -132,7 +132,7 @@ usage error.
 |---|---|---|
 | `--portal` | none | Portal root, for example `https://example.maps.arcgis.com`. Must be https, except `localhost` and `127.0.0.1`. Plain ASCII only, with no space. Required. |
 | `--item` | none | The 32 character item id of the app. Required. |
-| `--edits` | none | The edits file. Required. |
+| `--edits` | none | The edits file. Without it the two surfaces are only compared. |
 | `--token-file` | none | File holding the token. Falls back to `ARCGIS_TOKEN`. |
 | `--backup-dir` | none | Folder that keeps `data.json`, `draft.json` and `inverse.json`. Required with `--apply`. |
 | `--allow-divergent` | off | Write although the draft holds unpublished structural changes, or less markup than the published copy. |
@@ -145,11 +145,30 @@ usage error.
 The parser sets `allow_abbrev=False`. `--ap` does not mean `--apply`: it is a usage error
 (exit 64), and the self-test pins that.
 
-Exit codes: 0 done, or the check is clean. 1 refused. 2 a write failed. 3 written but not
+Exit codes: 0 done, or the check is clean. 1 refused, or a comparison found a difference. 2 a write failed. 3 written but not
 verified. 4 the app could not be read. 64 usage error. 70 a fault in the tool itself, such as an
 exception it did not expect. Exit 70 prints the exception with the token removed and says how many
 write requests were sent. Exit 1 covers every refusal, including a backup folder that cannot be
 made, so read the `REFUSED` line to tell them apart.
+
+### Compare the two surfaces
+
+Leave out `--edits` to see what the next Publish would change. Nothing is written:
+
+```
+python exbtwin.py --portal https://example.maps.arcgis.com --item 0123456789abcdef0123456789abcdef
+```
+
+```
+  /widgets/widget_1/config/title: published "Trail Map", draft "Park Map"
+  /widgets/widget_1/config/zoom: published 8, draft 9
+VERDICT: DIFFERENT in 2 place(s). The next Publish replaces the published copy with the draft.
+```
+
+The builder rewrites the tags of rich text when it saves the draft. Two texts that read the same
+without their tags are a note and not a difference, so a changed link or image source inside a
+rich text shows only in that note. A draft with fewer `style=` attributes, or with more empty image
+sources, is a difference. Long values are cut in the listing.
 
 ### Edits that differ between the surfaces
 
@@ -317,10 +336,10 @@ PASS  a fault in the tool exits 70, not the 1 that means refused, and scrubs the
 ...
 PASS  loading the file runs nothing by itself and exposes main
 --------------------------------------------------------------------
-225 assertions, 0 failed
+231 assertions, 0 failed
 ```
 
-The full run prints all 225 assertions. Each `...` line above is where this block is cut.
+The full run prints all 231 assertions. Each `...` line above is where this block is cut.
 
 The harness is the `check()` and `raises()` pair used across this portfolio. The test is part of
 the tool: fixtures are synthetic, and the portal is a stub on `127.0.0.1` that listens for the
@@ -350,7 +369,7 @@ exbtwin.py    1466      0    350      0   100%
 --------------------------------------------------------
 ```
 
-All 225 assertions give the same output on Windows (Python 3.13) and on Linux (Python 3.12).
+All 231 assertions give the same output on Windows (Python 3.13) and on Linux (Python 3.12).
 Compare the two transcripts after you remove the carriage returns that the Windows console adds:
 they are then identical, line by line. Nothing in the test depends on the platform. The one thing
 the offline run cannot reach is a real portal, see Limits.

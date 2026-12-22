@@ -26,6 +26,11 @@ was lost.
     python exbtwin.py --portal ... --item ... --edits edits.json --token-file t.txt \\
         --backup-dir ./backup --apply
 
+Without --edits it changes nothing and compares the two surfaces: every place
+where the draft holds something the visitors do not see yet, or the reverse.
+
+    python exbtwin.py --portal https://example.maps.arcgis.com --item <32 hex>
+
 An edits file is a JSON list. Each edit names a JSON Pointer (RFC 6901), the
 value it expects to replace and the new value. Rich-text markup legitimately
 differs between the surfaces, so expect_data, expect_draft, value_data and
@@ -37,7 +42,7 @@ value_draft override expect and value for one surface:
 Nothing is written without --apply. The token comes from --token-file or the
 ARCGIS_TOKEN environment variable, never from a flag.
 
-Exit codes: 0 done or check clean, 1 refused, 2 a write failed, 3 written but
+Exit codes: 0 done or check clean, 1 refused, or the surfaces differ, 2 a write failed, 3 written but
 not verified, 4 the app could not be read, 64 usage error, 70 a fault in the
 tool itself.
 """
@@ -113,6 +118,7 @@ _ITEM_ID = re.compile(r"^[0-9a-fA-F]{32}\Z")
 _INDEX = re.compile(r"^(0|[1-9][0-9]*)\Z")
 # Markup the portal is known to strip from a text= upload: inline styles, and
 # image sources that are blanked to src='' or src="".
+_TAG = re.compile(r"<[^>]*>")
 _STYLE = re.compile(r"\bstyle\s*=")
 _EMPTY_SRC = re.compile(r"\bsrc\s*=\s*(?:''|\"\")")
 
@@ -492,8 +498,12 @@ def load_token(token_file, environ):
 
 def usage_problem(args, token):
     """Return the first usage error for parsed arguments, else None."""
-    if not (args.portal and args.item and args.edits):
-        return "--portal, --item and --edits are all required."
+    if not (args.portal and args.item):
+        return "--portal and --item are both required."
+    if not args.edits and (args.apply or args.backup_dir
+                           or args.allow_divergent):
+        return ("--apply, --backup-dir and --allow-divergent need --edits. "
+                "Without --edits the surfaces are only compared.")
     if not check_item_id(args.item):
         return "--item must be the 32 character hex item id."
     bad = check_portal(args.portal)
@@ -720,6 +730,45 @@ def settle(portal, item_id, surface, original, wanted):
 
 
 # ------------------------------------------------------------ the run
+
+def compare(portal, item_id, say):
+    """Report where the two surfaces differ. Read-only. Returns an exit code.
+
+    The builder rewrites the tags of rich text when it saves the draft, so two
+    texts that read the same without their tags are a note, not a difference.
+    """
+    try:
+        info, data, draft = read_all(portal, item_id)
+    except PortalError as exc:
+        say("error: could not read the app: %s" % exc)
+        return EXIT_READ_FAILED
+    if info.get("type") != ITEM_TYPE:
+        say("  REFUSED: the item type is %s, not %s"
+            % (_short(info.get("type")), ITEM_TYPE))
+        return EXIT_REFUSED
+    hard, text = diff_docs(data, draft, ())
+    markup = [path for path in text
+              if _TAG.sub("", get_path(data, path)[1])
+              == _TAG.sub("", get_path(draft, path)[1])]
+    differ = sorted(hard + [path for path in text if path not in markup])
+    for path in differ:
+        sides = [_short(value) if found else "(absent)" for found, value
+                 in (get_path(data, path), get_path(draft, path))]
+        say("  %s: published %s, draft %s"
+            % ((format_pointer(path),) + tuple(sides)))
+    if markup:
+        say("  note: only the markup differs at %s" % _paths(markup))
+    lost = lost_markup(markup_marks(data, ()), markup_marks(draft, ()))
+    if lost:
+        say("  the draft holds less markup than the published copy (%s), and "
+            "the next Publish would ship the loss" % lost)
+    if differ or lost:
+        say("VERDICT: DIFFERENT in %d place(s). The next Publish replaces the "
+            "published copy with the draft." % (len(differ) or len(markup)))
+        return EXIT_REFUSED
+    say("VERDICT: SAME. The draft and the published copy agree.")
+    return EXIT_OK
+
 
 def execute(portal, item_id, edits, apply_, backup_dir, allow_divergent,
             retries, delay, say):
@@ -2203,6 +2252,68 @@ def _self_test():
             code, out, err = cli(["--token-file", tf])
             check(code == 0 and "VERDICT: ALLOW" in out and stub.posts() == [],
                   "the command line check run works with a token file")
+            # ---- no --edits: compare the two surfaces
+            def compared(extra=()):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    code = main(["--portal", stub.url, "--item", stub.item_id,
+                                 "--token-file", tf] + list(extra))
+                captured.append(out.getvalue() + err.getvalue())
+                return code, out.getvalue() + err.getvalue()
+
+            kept = copy.deepcopy((stub.data, stub.draft))
+            code, out = compared()
+            check(code == 0 and "VERDICT: SAME" in out and "only the markup "
+                  "differs at /widgets/widget_2/config/note" in out
+                  and stub.posts() == [],
+                  "two surfaces that differ only in rich-text tags are the "
+                  "same, and the place is named")
+            stub.draft["widgets"]["widget_1"]["config"]["title"] = "Park Map"
+            stub.draft["widgets"]["widget_1"]["config"]["zoom"] = 9
+            del stub.draft["dataSources"]["dataSource_1"]
+            stub.draft["widgets"]["widget_2"]["config"]["note"] = \
+                "<ul><li>closed</li></ul>"
+            code, out = compared()
+            check(code == 1 and "VERDICT: DIFFERENT in 4 place(s)" in out
+                  and "/widgets/widget_1/config/title: published \"Trail Map\""
+                      ", draft \"Park Map\"" in out
+                  and "config/zoom: published 8, draft 9" in out
+                  and "/dataSources/dataSource_1: published" in out
+                  and "draft (absent)" in out and "config/note: " in out
+                  and stub.posts() == [],
+                  "unpublished builder work is listed with both values, a "
+                  "label and the words of a rich text among them  "
+                  "<-- pinned defect")
+            stub.data, stub.draft = copy.deepcopy(kept)
+            stub.data["widgets"]["widget_2"]["config"]["note"] = \
+                "<p style='color:red'>open</p>"
+            code, out = compared()
+            check(code == 1 and "less markup" in out
+                  and "DIFFERENT in 1 place(s)" in out,
+                  "a draft that lost its styles is different although the "
+                  "words are the same  <-- pinned defect")
+            stub.data, stub.draft = kept
+            check(compared(["--apply", "--backup-dir", tmp])[0] == 64
+                  and compared(["--allow-divergent"])[0] == 64,
+                  "a write flag without --edits is a usage error")
+            real_read = globals()["read_all"]
+            try:
+                globals()["read_all"] = lambda _p, _i: ({"type": "Web Map"},
+                                                        {}, {})
+                code, out = compared()
+                check(code == 1 and "REFUSED: the item type" in out,
+                      "an item that is not an app is refused, not compared"
+                      "  <-- pinned defect")
+
+                def unreadable(_portal, _item):
+                    raise PortalError("no answer")
+
+                globals()["read_all"] = unreadable
+                check(compared()[0] == 4, "an app that cannot be read exits 4")
+            finally:
+                globals()["read_all"] = real_read
+
             nowrite = os.path.join(tmp, "nowrite")
             code, out, err = cli(["--token-file", tf, "--backup-dir", nowrite])
             check(code == 0 and "VERDICT: ALLOW" in out and stub.posts() == []
@@ -2401,7 +2512,8 @@ def _parse(argv):
     ap.add_argument("--portal",
                     help="portal root, e.g. https://example.maps.arcgis.com")
     ap.add_argument("--item", help="the 32 character item id of the app")
-    ap.add_argument("--edits", help="JSON file listing the edits")
+    ap.add_argument("--edits", help="JSON file listing the edits. Without it "
+                                    "the two surfaces are only compared.")
     ap.add_argument("--token-file", dest="token_file",
                     help="file holding the token and nothing else")
     ap.add_argument("--backup-dir", dest="backup_dir",
@@ -2456,13 +2568,17 @@ def main(argv=None):
         print("error: %s" % problem, file=sys.stderr)
         return EXIT_USAGE
     try:
-        with io.open(args.edits, encoding="utf-8-sig") as handle:
-            edits = parse_edits(handle.read())
+        edits = None
+        if args.edits:
+            with io.open(args.edits, encoding="utf-8-sig") as handle:
+                edits = parse_edits(handle.read())
     except (OSError, ValueError) as exc:
         print("error: the edits file: %s" % exc, file=sys.stderr)
         return EXIT_USAGE
     portal = Portal(args.portal, token, args.timeout)
     try:
+        if edits is None:
+            return compare(portal, args.item, print)
         return execute(portal, args.item, edits, args.apply, args.backup_dir,
                        args.allow_divergent, args.retries, args.retry_delay,
                        print)
